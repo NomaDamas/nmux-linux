@@ -61,45 +61,46 @@ test('overlay text clipping is deterministic', () => {
   assert.equal(overlay.clipDisplayText('abc', 4), 'abc');
 });
 
-test('responsive layout uses compact stable widths on small screens', () => {
+test('core panes keep fixed canonical widths on small clients (no shrink/reflow)', () => {
+  // A client narrower than the canonical core is cropped, never allowed to
+  // shrink the fixed core (issue #21): sidebar/main/status stay constant.
   const p = overlay.computeResponsiveLayout(80, 24, 26, { hasRight: true, wantSub: true });
-  assert.equal(p.mode, 'small');
-  assert.equal(p.sidebarWidth, 20);
+  assert.equal(p.sidebarWidth, 26);
+  assert.equal(p.rightWidth, 40);
+  assert.equal(p.mainWidth, 120);
   assert.equal(p.subWidth, 0);
-  assert.ok(p.mainWidth >= 36);
-  assert.ok(p.rightWidth >= 16);
 });
 
-test('responsive layout keeps full auxiliary column on wide screens', () => {
+test('main width is identical across monitor sizes (no reflow on reattach)', () => {
+  const narrow = overlay.computeResponsiveLayout(190, 50, 26, { hasRight: true });
+  const wide = overlay.computeResponsiveLayout(320, 80, 26, { hasRight: true });
+  assert.equal(narrow.mainWidth, wide.mainWidth);
+  assert.equal(narrow.sidebarWidth, wide.sidebarWidth);
+  assert.equal(narrow.rightWidth, wide.rightWidth);
+});
+
+test('wide-monitor width goes to the sub column, not main', () => {
   const p = overlay.computeResponsiveLayout(260, 45, 26, { hasRight: true, wantSub: true });
   assert.equal(p.mode, 'wide');
   assert.equal(p.sidebarWidth, 26);
+  assert.equal(p.mainWidth, 120);      // main stays canonical, never widened
   assert.ok(p.subWidth >= 40);
-  assert.ok(p.mainWidth > p.subWidth);
-  assert.ok(p.rightWidth >= 24);
+  assert.ok(p.subCount >= 1);
+  assert.equal(p.rightWidth, 40);
 });
 
-test('16:9 monitors stay 3-column (no sub pane); only ultrawide gets one', () => {
-  // A normal 16:9 monitor is ~3.4-3.5:1 in terminal cells even at high
-  // resolution where it spans many columns. It must NOT get a sub pane.
-  assert.equal(overlay.isWideAspect(179, 52), false);   // 3.44:1, 16:9
-  assert.equal(overlay.isWideAspect(240, 67), false);   // 3.58:1, high-res 16:9
+test('normal monitor (no spare width) stays 3-column with no sub pane', () => {
   const wide169 = overlay.computeResponsiveLayout(179, 52, 26, { hasRight: true, wantSub: true });
-  assert.equal(wide169.subWidth, 0, '16:9 must stay 3-column');
+  assert.equal(wide169.subWidth, 0, 'no spare width means 3-column');
   assert.notEqual(wide169.mode, 'wide');
-
-  // Genuine ultrawide (>=4.0) earns the extra far-right pane.
-  assert.equal(overlay.isWideAspect(260, 45), true);    // 5.78:1, 21:9
-  const ultra = overlay.computeResponsiveLayout(260, 45, 26, { hasRight: true, wantSub: true });
-  assert.equal(ultra.mode, 'wide');
-  assert.ok(ultra.subWidth >= 40, `expected an extra pane, got subWidth=${ultra.subWidth}`);
+  assert.equal(wide169.mainWidth, 120);
 });
 
-test('responsive layout collapses an existing sub pane instead of killing small-screen usability', () => {
-  const p = overlay.computeResponsiveLayout(92, 28, 26, { hasRight: true, hasSub: true });
-  assert.equal(p.sidebarWidth, 20);
+test('an existing sub pane collapses to a sliver when width is tight', () => {
+  const p = overlay.computeResponsiveLayout(200, 45, 26, { hasRight: true, hasSub: true });
+  assert.equal(p.mainWidth, 120);
+  assert.equal(p.sidebarWidth, 26);
   assert.ok(p.subWidth <= 12);
-  assert.ok(p.mainWidth >= 36);
 });
 
 test('sanitizeTitle drops kitty-graphics APC blobs that leak into pane_title', () => {
