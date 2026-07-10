@@ -2981,7 +2981,7 @@ function gitOverlayDaemon(cwd) {
 // process, and routes to the right project. The watcher inspects the
 // pane itself, so any agent in any window is seen consistently.
 
-const AGENT_BINS = new Set(['claude', 'codex', 'omx', 'gemini', 'aider', 'continue', 'cursor']);
+const AGENT_BINS = new Set(['gjc', 'claude', 'codex', 'omx', 'gemini', 'aider', 'continue', 'cursor']);
 
 function looksLikeAgent(cmdline) {
   const c = String(cmdline || '').replace(/\0/g, ' ').trim();
@@ -3790,5 +3790,8 @@ if (require.main === module) {
     parseGjcUserMessages,
     listGjcSessionFiles,
     readGjcSource,
+    looksLikeAgent,
+    looksLikeAgent,
+    findAgentPidsInPane,
   };
 }
