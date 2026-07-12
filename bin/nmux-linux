@@ -14,6 +14,8 @@ const CONFIG_PATH = path.join(CONFIG_DIR, 'projects.json');
 const STATE_PATH = path.join(CONFIG_DIR, 'state.json');
 const CLICKMAP_DIR = path.join(CONFIG_DIR, 'clickmaps');  // one file per sidebar pane
 const SESSION = 'nmux-linux';
+const PICKER_DIR = path.join(CONFIG_DIR, 'pickers');
+
 const SIDEBAR_WIDTH = 26;
 const SIDEBAR_MIN_WIDTH = 16;
 const SIDEBAR_COMPACT_WIDTH = 20;
@@ -239,6 +241,12 @@ function loadState() {
 function saveState(s) {
   ensureConfigDir();
   writeAtomic(STATE_PATH, JSON.stringify(s, null, 2) + '\n');
+}
+function saveStatePatch(mutator) {
+  const state = loadState();
+  const next = mutator(state) || state;
+  saveState(next);
+  return next;
 }
 
 function scanProjects() {
@@ -760,6 +768,87 @@ function nudgeSidebars() {
     }
   } catch {}
 }
+function sortClosedProjects(projects, openNames, closedAt = {}) {
+  const open = new Set(openNames || []);
+  return (projects || [])
+    .filter(p => p && p.name && !open.has(p.name))
+    .slice()
+    .sort((a, b) => (Number(closedAt[b.name]) || 0) - (Number(closedAt[a.name]) || 0));
+}
+
+function discoverProjectCandidates(cfg, openNames) {
+  const open = new Set(openNames || []);
+  const registered = new Set((cfg.projects || []).map(p => p.name));
+  const found = [];
+  const seen = new Set();
+  const exclude = new Set(['node_modules', '__pycache__', '.git', '.venv', 'venv', 'dist', 'build',
+    '.cache', '.next', '.nuxt', 'target', 'coverage', '.pytest_cache', 'tests', 'static', '.omc', '.omx']);
+  for (const root of SCAN_ROOTS) {
+    let entries;
+    try { entries = fs.readdirSync(root); } catch { continue; }
+    for (const name of entries) {
+      if (name.startsWith('.') || exclude.has(name) || seen.has(name) || open.has(name) || registered.has(name)) continue;
+      const dir = path.join(root, name);
+      let st; try { st = fs.statSync(dir); } catch { continue; }
+      if (!st.isDirectory()) continue;
+      seen.add(name);
+      found.push({ name, cwd: dir, mtime: st.mtimeMs });
+    }
+  }
+  found.sort((a, b) => b.mtime - a.mtime);
+  return found;
+}
+
+function pickerPath(kind) {
+  fs.mkdirSync(PICKER_DIR, { recursive: true });
+  return path.join(PICKER_DIR, `${kind}-${process.pid}-${Date.now()}.txt`);
+}
+
+function writePickerScript(kind, items) {
+  const file = pickerPath(kind);
+  const title = kind === 'closed' ? 'closed projects' : 'new projects';
+  const lines = [
+    `nmux-linux ${title}`,
+    '',
+    'Select a project and press Enter. Press q to cancel.',
+    '',
+  ];
+  for (let i = 0; i < items.length; i++) lines.push(`${String(i + 1).padStart(3)}  ${items[i].name}`);
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  return file;
+}
+
+function showProjectPicker(kind, anchorPane) {
+  const cfg = loadConfig() || initConfig();
+  const state = loadState();
+  const open = Array.isArray(state.open) ? state.open : [];
+  const items = kind === 'closed'
+    ? sortClosedProjects(cfg.projects || [], open, state.closedAt || {})
+    : discoverProjectCandidates(cfg, open);
+  if (!items.length) { userMsg(`nmux-linux: no ${kind} projects`, 2500); return; }
+  const listFile = writePickerScript(kind, items);
+  const names = items.map(p => p.name).join('\n');
+  const cmd = [
+    `printf '\x1b]2;nmux-linux ${kind}\x07'`,
+    `printf '%s\\n' ${shEsc(fs.readFileSync(listFile, 'utf8'))}`,
+    `printf '\\nnumber/name> '`,
+    `IFS= read -r __nmux_pick || exit 0`,
+    `case "$__nmux_pick" in q|Q|'') exit 0 ;; esac`,
+    `__nmux_names=${shEsc(names)}`,
+    `__nmux_name=$(printf '%s\\n' "$__nmux_names" | awk -v pick="$__nmux_pick" 'BEGIN{ if (pick ~ /^[0-9]+$/) n=pick+0 } n && NR==n { print; exit } !n && $0==pick { print; exit }')`,
+    `if [ -z "$__nmux_name" ]; then printf 'not found: %s\\n' "$__nmux_pick"; sleep 1; exit 1; fi`,
+    `exec ${shQuote(NODE_BIN)} ${shQuote(NMUX_BIN)} open "$__nmux_name"`,
+  ].join('; ');
+  const popupArgs = ['display-popup', '-E'];
+  if (anchorPane) popupArgs.push('-t', String(anchorPane));
+  popupArgs.push('-w', '70%', '-h', '70%', '-T', ` nmux-linux: ${kind} projects `, `bash -lc ${shEsc(cmd)}`);
+  const r = spawnSync('tmux', popupArgs, { encoding: 'utf8' });
+  try { fs.unlinkSync(listFile); } catch {}
+  if (r.status !== 0) {
+    userMsg(`nmux-linux: popup failed (${(r.stderr || '').trim().slice(0, 80)})`, 4000);
+  }
+}
+
 
 function openProject(arg) {
   if (!arg) throw new Error('usage: nmux-linux open <name|path>');
@@ -770,6 +859,12 @@ function openProject(arg) {
     userMsg(`nmux-linux: ${e.message}`, 4000);
     throw e;
   }
+  saveStatePatch(state => {
+    const closedAt = state.closedAt && typeof state.closedAt === 'object' ? { ...state.closedAt } : {};
+    delete closedAt[proj.name];
+    state.closedAt = closedAt;
+    return state;
+  });
   if (!sessionExists(cfg.session)) {
     saveState({ ...loadState(), open: [proj.name] });
     applySession();
@@ -793,12 +888,23 @@ function openProject(arg) {
   userMsg(`nmux-linux: opened ${proj.name} (${proj.cwd})`, 3500);
 }
 
+
 function closeWindow(idx) {
   if (!idx) return;
   if (!sessionExists(SESSION)) return;
+  const project = tmux(['display-message', '-p', '-t', `${SESSION}:${idx}`, '#{@nmuxlinux_project}'], { allowFail: true }).trim();
   tmux(['kill-window', '-t', `${SESSION}:${idx}`], { allowFail: true });
+  if (project) {
+    saveStatePatch(state => {
+      const closedAt = state.closedAt && typeof state.closedAt === 'object' ? { ...state.closedAt } : {};
+      closedAt[project] = Date.now();
+      state.closedAt = closedAt;
+      return state;
+    });
+  }
   setTimeout(() => captureAndSaveOpen(SESSION), 50);
 }
+
 function closeCurrent() {
   if (!process.env.TMUX) { console.error('not inside tmux'); return; }
   const info = tmux(['display-message', '-p', '#{session_name}\t#{window_index}'], { allowFail: true });
@@ -1674,6 +1780,12 @@ function clickHandler(rowStr, colStr, paneId) {
       case 'reopen':
         try { openProject(best.arg); }
         catch (e) { logClick(`reopen-error arg=${best.arg} err=${(e.message || e).slice(0, 200)}`); console.error(e.message); }
+        break;
+      case 'more-closed':
+        showProjectPicker('closed', paneId);
+        break;
+      case 'more-new':
+        showProjectPicker('new', paneId);
         break;
       case 'add':
         promptCommand(paneId);
@@ -3040,7 +3152,8 @@ function gitOverlayDaemon(cwd) {
 // process, and routes to the right project. The watcher inspects the
 // pane itself, so any agent in any window is seen consistently.
 
-const AGENT_BINS = new Set(['claude', 'codex', 'omx', 'gemini', 'aider', 'continue', 'cursor']);
+const AGENT_BINS = new Set(['gjc', 'claude', 'codex', 'omx', 'gemini', 'aider', 'continue', 'cursor']);
+
 
 function looksLikeAgent(cmdline) {
   const c = String(cmdline || '').replace(/\0/g, ' ').trim();
@@ -3071,6 +3184,66 @@ function findAgentPidsInPane(rootPid, proc) {
   }
   return agents;
 }
+
+function currentGjcScreenText(text) {
+  const s = String(text || '');
+  const marker = 'GJC forge';
+  const idx = s.lastIndexOf(marker);
+  if (idx < 0) return s;
+  const lineStart = s.lastIndexOf('\n', idx);
+  return s.slice(lineStart >= 0 ? lineStart + 1 : idx);
+}
+
+function isGjcPromptReadyText(text) {
+  const s = currentGjcScreenText(text);
+  if (!/>\s*Type your message\.\.\./.test(s)) return false;
+  const activeLine = /(^|\n)\s*(?:[⏳•] |[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+)/.test(s);
+  if (activeLine) return false;
+  if (/\baction="await"\b|\btimeout_ms=|\bSubagent\b[\s\S]{0,300}\(no output\)/.test(s)) return false;
+  return true;
+}
+
+function isGjcMaintenanceHandoffText(text) {
+  const s = currentGjcScreenText(text);
+  if (!/\bAuto-handoff(?: completed| cancelled)?\b|Auto context-full maintenance/.test(s)) return false;
+
+  // Handoff/compaction is session maintenance, not user-visible development
+  // work. Do not suppress genuine tool/subagent activity that happens after
+  // the handoff resumed real work.
+  if (/\b(action="await"|timeout_ms=|subagent\b|task:\s|bash:\s|read\s|edit\s|write\s|todo write\s|browser\s|lsp\s|search\s)/i.test(s)) return false;
+  if (/continuing action steps/i.test(s)) return true;
+  if (/>\s*Type your message\.\.\./.test(s)) return true;
+  return /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*Auto-handoff/.test(s);
+}
+
+function paneHasGjcAgent(rootPid, proc) {
+  for (const pid of findAgentPidsInPane(rootPid, proc)) {
+    if (agentNameFromCmdline(proc.commands.get(String(pid))) === 'gjc') return true;
+  }
+  return false;
+}
+
+function capturePaneTail(paneId, lines = 35) {
+  if (!paneId) return '';
+  return tmux(['capture-pane', '-p', '-t', paneId, '-S', `-${lines}`], { allowFail: true });
+}
+
+function gjcPromptReadyInWindow(info, proc) {
+  for (const pane of info.panes || []) {
+    if (!paneHasGjcAgent(pane.ppid, proc)) continue;
+    if (isGjcPromptReadyText(capturePaneTail(pane.pid))) return true;
+  }
+  return false;
+}
+
+function gjcMaintenanceHandoffInWindow(info, proc) {
+  for (const pane of info.panes || []) {
+    if (!paneHasGjcAgent(pane.ppid, proc)) continue;
+    if (isGjcMaintenanceHandoffText(capturePaneTail(pane.pid))) return true;
+  }
+  return false;
+}
+
 
 // Read cumulative CPU ticks (utime + stime) for a pid. Process is gone
 // or unreadable → 0 (treated as "no activity recorded").
@@ -3146,6 +3319,11 @@ function watchAgentsDaemon() {
                                      // (streamed tokens / quick output)
                                      // since heartbeats never write to
                                      // the visible buffer.
+  const PROMPT_READY_CPU_ACTIVE_THRESHOLD = 180; // GJC prompt-ready status redraws
+                                           // can burn ~60-80 ticks without
+                                           // real work. While the prompt is
+                                           // visible, require a stronger CPU
+                                           // signal before keeping running.
   const QUIET_TICKS_TO_DONE = 4;     // running→done after ~12 idle seconds
                                      // by default. Long enough that an LLM
                                      // briefly thinking between bursts
@@ -3185,18 +3363,20 @@ function watchAgentsDaemon() {
     let out;
     try {
       out = tmux(['list-panes', '-s', '-t', SESSION, '-F',
-        '#{window_id}\t#{window_index}\t#{pane_pid}\t#{pane_tty}\t#{pane_title}'],
+        '#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_title}'],
         { allowFail: true });
     } catch { return; }
     const proc = readProcIndex();
     const byWin = new Map();
     for (const line of out.split('\n')) {
       if (!line) continue;
-      const [wid, widx, ppid, ptty, title] = line.split('\t');
+      const [wid, widx, paneId, ppid, ptty, title] = line.split('\t');
       if (title === 'nmux-linux-sidebar') continue;
-      if (!byWin.has(wid)) byWin.set(wid, { idx: widx, ppids: [], ptys: [] });
+      if (!byWin.has(wid)) byWin.set(wid, { idx: widx, ppids: [], ptys: [], panes: [] });
       byWin.get(wid).ppids.push(ppid);
       byWin.get(wid).ptys.push(ptty);
+      byWin.get(wid).panes.push({ pid: paneId, ppid, ptty, title });
+
     }
     // Forget windows that no longer exist.
     for (const wid of Array.from(prevQuietTicks.keys())) {
@@ -3242,19 +3422,53 @@ function watchAgentsDaemon() {
       }
       const agents = info.ppids.flatMap(pid => findAgentPidsInPane(pid, proc));
       let active = false;
+      let maxCpuDelta = 0;
       const trigger = [];
-      // (a) CPU delta on any agent process
+      // (a) CPU delta on any recognized coding-agent process. Real agent
+      // CPU wins over prompt-ready heuristics because several coding agents
+      // keep an input box or long-lived daemon visible while work is active.
       for (const apid of agents) {
         const cur = readCpuTicks(apid);
         const prev = prevCpu.get(apid);
         prevCpu.set(apid, cur);
         if (prev != null) {
           const delta = cur - prev;
+          maxCpuDelta = Math.max(maxCpuDelta, delta);
           if (delta >= CPU_ACTIVE_THRESHOLD) {
             active = true;
             trigger.push(`cpu ${apid}:${delta}`);
           }
         }
+      }
+      const maintenanceHandoff = gjcMaintenanceHandoffInWindow(info, proc);
+      if (maintenanceHandoff) {
+        for (const ptty of info.ptys) {
+          if (!ptty || ptty === '-') continue;
+          try { prevPtyMtime.set(ptty, fs.statSync(ptty).mtimeMs); } catch {}
+        }
+        prevQuietTicks.set(wid, QUIET_TICKS_TO_DONE);
+        const curStatus = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status'],
+          { allowFail: true }).trim();
+        if (curStatus === 'running') {
+          setWindowStatus(target, 'done', undefined, { allowFail: true });
+          wlog(`w=${info.idx} running→done gjc-maintenance-handoff`);
+        }
+        continue;
+      }
+      const promptReady = gjcPromptReadyInWindow(info, proc);
+      if (promptReady && maxCpuDelta < PROMPT_READY_CPU_ACTIVE_THRESHOLD) {
+        for (const ptty of info.ptys) {
+          if (!ptty || ptty === '-') continue;
+          try { prevPtyMtime.set(ptty, fs.statSync(ptty).mtimeMs); } catch {}
+        }
+        prevQuietTicks.set(wid, QUIET_TICKS_TO_DONE);
+        const curStatus = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status'],
+          { allowFail: true }).trim();
+        if (curStatus === 'running') {
+          setWindowStatus(target, 'done', undefined, { allowFail: true });
+          wlog(`w=${info.idx} running→done gjc-prompt-ready cpu=${maxCpuDelta}`);
+        }
+        continue;
       }
       // (b) PTY mtime advanced this tick — agent producing output.
       // Single-tick bump now counts (we removed the two-in-a-row rule
@@ -3849,5 +4063,9 @@ if (require.main === module) {
     parseGjcUserMessages,
     listGjcSessionFiles,
     readGjcSource,
+    agentNameFromCmdline,
+    looksLikeAgent,
+    isGjcPromptReadyText,
+    currentGjcScreenText,
   };
 }

@@ -48,7 +48,9 @@ function writeAtomic(filePath, content) {
   fs.writeFileSync(tmp, content);
   fs.renameSync(tmp, filePath);
 }
-const DISCOVER_LIMIT = 30;
+const CLOSED_INLINE_LIMIT = 12;
+const DISCOVER_INLINE_LIMIT = 12;
+
 const DISCOVER_EXCLUDE = new Set([
   'node_modules', '__pycache__', '.git', '.venv', 'venv', 'dist', 'build',
   '.cache', '.next', '.nuxt', 'target', 'coverage', '.pytest_cache',
@@ -86,6 +88,8 @@ function rowStyle(s, active) {
   return { open: '', close: '', loud: false };
 }
 function termWidth() { return process.stdout.columns || 26; }
+function termHeight() { return process.stdout.rows || 40; }
+
 const ANSI_RE = /^\x1b\[[0-9;]*m/;
 // Terminal display width of a single code point. A clickmap row maps a
 // logical line to an action, while tmux reports the click's *visual* row.
@@ -186,13 +190,25 @@ function persistOpen(rows) {
   try {
     let cur = {};
     if (fs.existsSync(STATE_PATH)) cur = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
-    const same = JSON.stringify(cur.open || []) === JSON.stringify(open);
-    if (!same) {
-      cur.open = open;
-      writeAtomic(STATE_PATH, JSON.stringify(cur, null, 2) + '\n');
+    const prevOpen = Array.isArray(cur.open) ? cur.open : [];
+    const same = JSON.stringify(prevOpen) === JSON.stringify(open);
+    if (same) return;
+    const nextOpen = new Set(open);
+    const prevOpenSet = new Set(prevOpen);
+    const closedAt = cur.closedAt && typeof cur.closedAt === 'object' ? { ...cur.closedAt } : {};
+    const now = Date.now();
+    for (const name of prevOpen) {
+      if (name && !nextOpen.has(name)) closedAt[name] = now;
     }
+    for (const name of open) {
+      if (name && !prevOpenSet.has(name)) delete closedAt[name];
+    }
+    cur.open = open;
+    cur.closedAt = closedAt;
+    writeAtomic(STATE_PATH, JSON.stringify(cur, null, 2) + '\n');
   } catch {}
 }
+
 
 function parseRows(out) {
   return out
@@ -226,8 +242,9 @@ function normalizeRows(rows, now = Date.now()) {
   return rows.map(r => ({ ...r, s: normalizeStatus(r.s, r.statusAt, now) }));
 }
 
-function buildSidebarFrame({ rows, registry, discover, width, frame = __frame }) {
+function buildSidebarFrame({ rows, registry, discover, width, height, frame = __frame }) {
   const w = width || 26;
+  const h = Math.max(12, Math.floor(Number(height) || 40));
   // Keep every non-clickable chrome line to a single visual terminal row.
   // If the sidebar is briefly narrower than its configured width (tmux can
   // resize panes proportionally before our self-correction runs), an
@@ -239,11 +256,23 @@ function buildSidebarFrame({ rows, registry, discover, width, frame = __frame })
   const lineW = Math.max(1, w - 1);
   const rowTextW = Math.max(1, w - 3);
   const openNames = new Set(rows.map(r => (r.p || r.n).replace(/^[✓✕?…! ]+\s*/, '')));
-  const closed = registry.filter(p => !openNames.has(p.name));
+  let state = {};
+  try { state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')); } catch {}
+  const closedAt = state.closedAt && typeof state.closedAt === 'object' ? state.closedAt : {};
+  const closed = registry
+    .filter(p => !openNames.has(p.name))
+    .slice()
+    .sort((a, b) => (Number(closedAt[b.name]) || 0) - (Number(closedAt[a.name]) || 0));
   const registryNames = new Set(registry.map(p => p.name));
-  const visibleDiscover = discover
-    .filter(p => !openNames.has(p.name) && !registryNames.has(p.name))
-    .slice(0, DISCOVER_LIMIT);
+  const discoverAll = discover
+    .filter(p => !openNames.has(p.name) && !registryNames.has(p.name));
+  const fixedRows = 2 + rows.length + 1 + 2 + 6;
+  const sectionHeaders = (closed.length ? 2 : 0) + (discoverAll.length ? 2 : 0);
+  const remaining = Math.max(4, h - fixedRows - sectionHeaders);
+  const sectionBudget = Math.max(3, Math.floor(remaining / Math.max(1, (closed.length ? 1 : 0) + (discoverAll.length ? 1 : 0))));
+  const closedLimit = Math.max(1, Math.min(CLOSED_INLINE_LIMIT, sectionBudget - 1));
+  const discoverLimit = Math.max(1, Math.min(DISCOVER_INLINE_LIMIT, sectionBudget - 1));
+
 
   const lines = [];
   lines.push(pad('\x1b[1;38;5;46m nmux-linux\x1b[0m \x1b[2m· projects\x1b[0m', lineW));
@@ -292,26 +321,38 @@ function buildSidebarFrame({ rows, registry, discover, width, frame = __frame })
   if (closed.length) {
     lines.push(pad('\x1b[2m closed (click to reopen)\x1b[0m', w - 1));
     row++;
-    // limit to first 12 to avoid overwhelming sidebar
-    for (const p of closed.slice(0, 20)) {
+    const visibleClosed = closed.slice(0, closedLimit);
+    for (const p of visibleClosed) {
       lines.push(pad(`\x1b[37m   ${p.name}\x1b[0m`, w - 1));
       map.push(`${row}\treopen\t${p.name}\t0`);
+      row++;
+    }
+    if (closed.length > visibleClosed.length) {
+      lines.push(pad(`\x1b[37m   ... ${closed.length - visibleClosed.length} more\x1b[0m`, w - 1));
+      map.push(`${row}\tmore-closed\t-\t0`);
       row++;
     }
     lines.push(''); row++;
   }
 
   // -------- discoverable subfolders (not yet a project) --------
-  if (visibleDiscover.length) {
+  if (discoverAll.length) {
     lines.push(pad('\x1b[2m new (click to start)\x1b[0m', w - 1));
     row++;
+    const visibleDiscover = discoverAll.slice(0, discoverLimit);
     for (const p of visibleDiscover) {
       lines.push(pad(`\x1b[36m   ${p.name}\x1b[0m`, w - 1));
       map.push(`${row}\treopen\t${p.name}\t0`);
       row++;
     }
+    if (discoverAll.length > visibleDiscover.length) {
+      lines.push(pad(`\x1b[36m   ... ${discoverAll.length - visibleDiscover.length} more\x1b[0m`, w - 1));
+      map.push(`${row}\tmore-new\t-\t0`);
+      row++;
+    }
     lines.push(''); row++;
   }
+
 
   // -------- + new project --------
   lines.push(pad('\x1b[1;36m + new project\x1b[0m', w - 1));
@@ -465,6 +506,8 @@ function render({ forceScan = false } = {}) {
     refreshCaches(now, forceScan);
     selfCorrectWidth(now);
     const w = termWidth();
+    const h = termHeight();
+
     const fmt = '#{window_index}\t#{window_name}\t#{window_active}\t#{@nmuxlinux_status}\t#{@nmuxlinux_project}\t#{@nmuxlinux_message}\t#{@nmuxlinux_status_at}';
     const rows = normalizeRows(parseRows(t(['list-windows', '-t', SESSION, '-F', fmt])), now);
     __anyRunning = rows.some(r => r.s === 'running');
@@ -473,6 +516,7 @@ function render({ forceScan = false } = {}) {
       registry: __registryCache,
       discover: __discoverCache,
       width: w,
+      height: h,
       frame: __frame,
     });
 
@@ -566,6 +610,8 @@ else module.exports = {
   parseRows,
   responsiveSidebarWidth,
   RUNNING_STALE_MS,
+  CLOSED_INLINE_LIMIT,
+  DISCOVER_INLINE_LIMIT,
   SPINNER,
   terminalFrame,
 };

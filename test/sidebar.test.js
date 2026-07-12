@@ -2,6 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const sidebar = require('../bin/nmux-linux-sidebar');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
 const stripAnsi = s => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 
 test('parseRows decodes tmux list-windows output', () => {
@@ -150,4 +155,44 @@ test('terminalFrame wraps output in synchronized update sequence', () => {
   const out = sidebar.terminalFrame('body');
   assert.ok(out.startsWith('\x1b[?2026h\x1b[2J\x1b[H'));
   assert.ok(out.endsWith('\x1b[?2026l'));
+});
+test('closed projects sort by recent close time and overflow to more row', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nmux-sidebar-'));
+  const script = `
+    process.env.HOME = ${JSON.stringify(tmp)};
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const sidebar = require(${JSON.stringify(path.resolve(__dirname, '../bin/nmux-linux-sidebar'))});
+    fs.mkdirSync(path.join(process.env.HOME, '.config', 'nmux-linux'), { recursive: true });
+    fs.writeFileSync(path.join(process.env.HOME, '.config', 'nmux-linux', 'state.json'), JSON.stringify({ closedAt: { old: 10, newest: 30, middle: 20 } }));
+    const registry = [{ name: 'old' }, { name: 'newest' }, { name: 'middle' }]
+      .concat(Array.from({ length: 20 }, (_, i) => ({ name: 'closed-' + i })));
+    const out = sidebar.buildSidebarFrame({ rows: [], registry, discover: [], width: 30, height: 30 });
+    console.log(JSON.stringify({ body: out.body, clickmap: out.clickmap }));
+  `;
+  const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  const body = stripAnsi(out.body);
+  assert.ok(body.indexOf('newest') < body.indexOf('middle'));
+  assert.ok(body.indexOf('middle') < body.indexOf('old'));
+  assert.match(body, /\.\.\. \d+ more/);
+  assert.match(out.clickmap, /\tmore-closed\t-\t0/);
+});
+
+test('new project overflow renders separate more row', () => {
+  const discover = Array.from({ length: 25 }, (_, i) => ({ name: 'new-' + i, mtime: 100 - i }));
+  const out = sidebar.buildSidebarFrame({ rows: [], registry: [], discover, width: 30, height: 24 });
+  const body = stripAnsi(out.body);
+  assert.match(body, /new \(click to start\)/);
+  assert.match(body, /\.\.\. \d+ more/);
+  assert.match(out.clickmap, /\tmore-new\t-\t0/);
+});
+
+test('closed and new overflow controls are separate clickmap actions', () => {
+  const registry = Array.from({ length: 20 }, (_, i) => ({ name: 'closed-' + i }));
+  const discover = Array.from({ length: 20 }, (_, i) => ({ name: 'new-' + i }));
+  const out = sidebar.buildSidebarFrame({ rows: [], registry, discover, width: 30, height: 28 });
+  assert.match(out.clickmap, /\tmore-closed\t-\t0/);
+  assert.match(out.clickmap, /\tmore-new\t-\t0/);
 });

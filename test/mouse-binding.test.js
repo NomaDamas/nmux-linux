@@ -18,6 +18,8 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 
+const nmux = require('../bin/nmux-linux');
+
 const SRC = fs.readFileSync(
   path.join(__dirname, '..', 'bin', 'nmux-linux'), 'utf8');
 
@@ -83,4 +85,78 @@ test('finishing a manual border drag re-pins the fixed panes via fix-layout (#13
     `border-drag binding must run fix-layout via NMUX_RUN: ${drag[0]}`);
   assert.doesNotMatch(SRC, /set-hook -g after-resize-pane/,
     'after-resize-pane must not be hooked (it storms from fix-layout resizes)');
+});
+
+test('watcher classifies gjc as an active coding agent (#23)', () => {
+  assert.equal(nmux.looksLikeAgent('gjc'), true);
+  assert.equal(nmux.looksLikeAgent('/home/cheol/.local/bin/gjc --resume abc'), true);
+  assert.equal(nmux.agentNameFromCmdline('gjc --resume abc'), 'gjc');
+});
+
+test('watcher classifies supported coding agents, not only gjc', () => {
+  for (const [cmdline, name] of [
+    ['claude --resume abc', 'claude'],
+    ['/usr/local/bin/codex exec task', 'codex'],
+    ['omx resume xyz', 'omx'],
+    ['gemini -p prompt', 'gemini'],
+    ['aider --model foo', 'aider'],
+    ['continue --help', 'continue'],
+    ['cursor --wait .', 'cursor'],
+  ]) {
+    assert.equal(nmux.looksLikeAgent(cmdline), true, `${cmdline} should be recognized`);
+    assert.equal(nmux.agentNameFromCmdline(cmdline), name);
+  }
+});
+
+test('watcher samples agent CPU before prompt-ready heuristics', () => {
+  const cpuLoop = SRC.indexOf('CPU delta on any recognized coding-agent process');
+  const promptGate = SRC.indexOf('const promptReady = gjcPromptReadyInWindow');
+  assert.ok(cpuLoop >= 0, 'CPU activity block must be present');
+  assert.ok(promptGate > cpuLoop, 'prompt-ready heuristic must run after CPU activity sampling');
+  assert.match(SRC, /PROMPT_READY_CPU_ACTIVE_THRESHOLD = 180/,
+    'prompt-ready panes need a stronger CPU signal to avoid heartbeat false-running');
+});
+
+test('gjc prompt-ready detection ignores idle status redraw but not active work', () => {
+  assert.equal(nmux.isGjcPromptReadyText(`
+ gajae
+ 작업 끝.
+ ┌────────────────────────┐
+ │ > Type your message... │
+ └────────────────────────┘
+`), true);
+
+  assert.equal(nmux.isGjcPromptReadyText(`
+ ⏳ Bash: $ sleep 180
+ ┌────────────────────────┐
+ │ > Type your message... │
+ └────────────────────────┘
+`), false);
+
+  assert.equal(nmux.isGjcPromptReadyText(`
+ ⠙ Read the bash-rejection test. ⟦esc⟧
+ ┌────────────────────────┐
+ │ > Type your message... │
+ └────────────────────────┘
+`), false);
+});
+
+test('gjc prompt-ready ignores stale active markers before latest forge banner', () => {
+  const text = `
+ ⠹ Auto-handoff… (esc to cancel)
+ │ > Type your message... │
+
+╭─── gjc v0.4.3 · GJC forge ─────────────────────╮
+│ [ ⬢ Claude Opus 4.8 via Nomadamas ]            │
+╰────────────────────────────────────────────────╯
+
+ gajae
+ I do not have any previous task to resume.
+ ⬢ Opus 4.8 via Nomadamas · ◒ med / 📁 ~/projects/x ─ ◫ 11.1%/300K ⟲
+┌────────────────────────┐
+│ > Type your message... │
+└────────────────────────┘
+`;
+  assert.equal(nmux.currentGjcScreenText(text).includes('Auto-handoff…'), false);
+  assert.equal(nmux.isGjcPromptReadyText(text), true);
 });
