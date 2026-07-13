@@ -4,6 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'nmux-home-'));
+process.env.HOME = TEST_HOME;
 const overlay = require('../bin/nmux-linux');
 
 test('parseGjcUserMessages extracts only user-typed messages, trimmed and ordered', () => {
@@ -124,4 +126,33 @@ test('graphics-blob title resolves to main pane, not a reserved role', () => {
   // Trusted titles still route correctly.
   assert.equal(overlay.paneRoleOf('nmux-linux-sidebar'), 'sidebar');
   assert.equal(overlay.paneRoleOf('proj-status'), 'status');
+});
+test('layout lock serializes overlapping fix-layout hook runs', () => {
+  let nestedRan = false;
+  const outer = overlay.withLayoutLock(() => {
+    assert.equal(overlay.withLayoutLock(() => { nestedRan = true; }), false);
+  });
+  assert.equal(outer, true);
+  assert.equal(nestedRan, false, 'second reconciliation must not run while lock is held');
+});
+
+
+test('stale layout lock is reclaimed after interrupted fix-layout', () => {
+  const before = Date.now;
+  const staleNow = 1_000_000;
+  Date.now = () => staleNow;
+  try {
+    const home = TEST_HOME;
+    const lockDir = path.join(home, '.config', 'nmux-linux', '.fix-layout.lock');
+    fs.mkdirSync(lockDir, { recursive: true });
+    fs.utimesSync(lockDir,
+      new Date(staleNow - overlay.LAYOUT_LOCK_STALE_MS - 1),
+      new Date(staleNow - overlay.LAYOUT_LOCK_STALE_MS - 1));
+    let ran = false;
+    assert.equal(overlay.withLayoutLock(() => { ran = true; }), true);
+    assert.equal(ran, true);
+    assert.equal(fs.existsSync(lockDir), false, 'lock directory should be removed after release');
+  } finally {
+    Date.now = before;
+  }
 });

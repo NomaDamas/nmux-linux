@@ -182,6 +182,8 @@ function which(bin) {
 function shEsc(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
 
 const RUNNING_STATUS_STALE_MS = 45_000;
+const LAYOUT_LOCK_STALE_MS = 8_000;
+
 
 function setWindowStatus(target, status, message, opts = {}) {
   tmux(['set-window-option', '-t', target, '@nmuxlinux_status', status], opts);
@@ -197,6 +199,44 @@ function runningStatusIsFresh(target) {
   const at = parseInt(atStr, 10);
   return Number.isFinite(at) && at > 0 && Date.now() - at <= RUNNING_STATUS_STALE_MS;
 }
+function withLayoutLock(fn) {
+  ensureConfigDir();
+  const lockDir = path.join(CONFIG_DIR, '.fix-layout.lock');
+  const acquire = () => {
+    try {
+      fs.mkdirSync(lockDir);
+      fs.writeFileSync(path.join(lockDir, 'owner'), `${process.pid}\t${Date.now()}\n`);
+      return true;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') return false;
+      let stale = false;
+      try {
+        const st = fs.statSync(lockDir);
+        stale = Date.now() - st.mtimeMs > LAYOUT_LOCK_STALE_MS;
+      } catch {
+        stale = true;
+      }
+      if (!stale) return false;
+      try { fs.rmSync(lockDir, { recursive: true, force: true }); }
+      catch { return false; }
+      try {
+        fs.mkdirSync(lockDir);
+        fs.writeFileSync(path.join(lockDir, 'owner'), `${process.pid}\t${Date.now()}\n`);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  };
+  if (!acquire()) return false;
+  try {
+    fn();
+    return true;
+  } finally {
+    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 
 // ---------- config / state ----------
 function ensureConfigDir() { fs.mkdirSync(CONFIG_DIR, { recursive: true }); }
@@ -1055,39 +1095,42 @@ function convergeResponsiveWindowLayout(cfg, info) {
 }
 
 function fixLayout() {
-  // tmux scales panes proportionally on resize; converge every nmux-linux
-  // window back to a monitor-size-aware layout. Small clients get a narrower
-  // sidebar and collapsed auxiliary pane; wide clients keep the larger
-  // proportions. Automatic resize never kills panes.
+  // tmux can fire client-attached, client-resized and window-resized as a
+  // burst during reconnect. Each hook runs in the background; without a
+  // process-level guard two fix-layout runs can both observe "no sub pane"
+  // and both split one on ultrawide displays. Serialize the reconciliation so
+  // attach/resize storms converge to one stable pane set.
   if (process.env.NMUX_LINUX_HOOK_SESSION && process.env.NMUX_LINUX_HOOK_SESSION !== SESSION) return;
   if (!sessionExists(SESSION)) return;
-  const cfg = loadConfig() || initConfig();
-  const out = tmux(['list-panes', '-s', '-t', SESSION, '-F',
-    '#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_pid}\t#{pane_width}\t#{window_width}\t#{window_height}\t#{@nmuxlinux_project}\t#{pane_current_path}\t#{pane_current_command}'],
-    { allowFail: true });
-  const byWin = new Map();
-  for (const line of out.split('\n')) {
-    if (!line) continue;
-    const [wid, widx, pid, title, ppid, widthStr, winWStr, winHStr, proj, paneCwd, paneCmd] = line.split('\t');
-    const isSidebar = title === 'nmux-linux-sidebar' || isSidebarPid(ppid);
-    const width = parseInt(widthStr, 10) || 0;
-    if (!byWin.has(wid)) byWin.set(wid, {
-      idx: widx,
-      proj,
-      paneCwd,
-      winW: parseInt(winWStr, 10),
-      winH: parseInt(winHStr, 10),
-      panes: [],
-    });
-    byWin.get(wid).panes.push({ pid, title, ppid, isSidebar, width, paneCwd, paneCmd });
-  }
-  for (const [, info] of byWin) {
-    rebuildMissingMain(cfg, info);
-    ensureTaskOverlay(cfg, info);
-    ensureSubPane(cfg, info);
-    convergeResponsiveWindowLayout(cfg, info);
-  }
-  if (hudSuppressionActive()) killOmxHudPanes();
+  withLayoutLock(() => {
+    const cfg = loadConfig() || initConfig();
+    const out = tmux(['list-panes', '-s', '-t', SESSION, '-F',
+      '#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_pid}\t#{pane_width}\t#{window_width}\t#{window_height}\t#{@nmuxlinux_project}\t#{pane_current_path}\t#{pane_current_command}'],
+      { allowFail: true });
+    const byWin = new Map();
+    for (const line of out.split('\n')) {
+      if (!line) continue;
+      const [wid, widx, pid, title, ppid, widthStr, winWStr, winHStr, proj, paneCwd, paneCmd] = line.split('\t');
+      const isSidebar = title === 'nmux-linux-sidebar' || isSidebarPid(ppid);
+      const width = parseInt(widthStr, 10) || 0;
+      if (!byWin.has(wid)) byWin.set(wid, {
+        idx: widx,
+        proj,
+        paneCwd,
+        winW: parseInt(winWStr, 10),
+        winH: parseInt(winHStr, 10),
+        panes: [],
+      });
+      byWin.get(wid).panes.push({ pid, title, ppid, isSidebar, width, paneCwd, paneCmd });
+    }
+    for (const [, info] of byWin) {
+      rebuildMissingMain(cfg, info);
+      ensureTaskOverlay(cfg, info);
+      ensureSubPane(cfg, info);
+      convergeResponsiveWindowLayout(cfg, info);
+    }
+    if (hudSuppressionActive()) killOmxHudPanes();
+  });
 }
 
 function paneRunsTaskOverlay(rootPid) {
@@ -3793,5 +3836,7 @@ if (require.main === module) {
     looksLikeAgent,
     looksLikeAgent,
     findAgentPidsInPane,
+    withLayoutLock,
+    LAYOUT_LOCK_STALE_MS,
   };
 }
