@@ -563,10 +563,12 @@ function buildLayout(cfg, target, project, cwd, shell) {
   const TITLE_BASH = paneTitleFor(project.name, 'bash');
 
   if (plan.subWidth > 0) {
-    // Step 1: from main, split → sub at far right.
-    tmux(['split-window', '-t', target, '-h', '-l', String(plan.subWidth), '-c', cwd, shell],
-      { allowFail: true });
-    tmux(['select-pane', '-t', target, '-T', TITLE_SUB], { allowFail: true });
+    // Step 1: from main, split → sub at far right. Capture the new pane id
+    // and title that pane directly; targeting the active window is racy when
+    // resize/fix-layout hooks run between split-window and select-pane.
+    const subPaneId = tmux(['split-window', '-t', target, '-h', '-l', String(plan.subWidth), '-c', cwd,
+      '-P', '-F', '#{pane_id}', shell], { allowFail: true }).trim();
+    if (subPaneId) tmux(['select-pane', '-t', subPaneId, '-T', TITLE_SUB], { allowFail: true });
     tmux(['select-pane', '-t', target, '-L'], { allowFail: true });
   }
 
@@ -1068,11 +1070,56 @@ function resizePaneWidth(pid, width, currentWidth) {
   tmux(['resize-pane', '-t', pid, '-x', String(w)], { allowFail: true });
 }
 
+function pickMainPane(panes) {
+  const candidates = (panes || []).filter(p => !p.isSidebar && !isReservedPaneTitle(p.title));
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => (Number(b.width) || 0) - (Number(a.width) || 0));
+  return candidates[0];
+}
+
+function paneLooksIdleBareShell(pane, proc = null) {
+  const cmd = String(pane && pane.paneCmd || '').split('/').pop();
+  if (!/^(?:ba|z|fi|k)?sh$/.test(cmd)) return false;
+  const rootPid = pane && pane.ppid ? String(pane.ppid) : '';
+  if (!rootPid || !proc || !proc.children) return true;
+  const stack = [...(proc.children.get(rootPid) || [])];
+  const seen = new Set();
+  while (stack.length) {
+    const pid = String(stack.pop());
+    if (!pid || seen.has(pid)) continue;
+    seen.add(pid);
+    const childCmd = normalizeCmdline(proc.commands && proc.commands.get(pid));
+    if (childCmd) return false;
+    for (const child of proc.children.get(pid) || []) stack.push(child);
+  }
+  return true;
+}
+
+function orphanPanesToReap(info, proc = null) {
+  if (!info || !Array.isArray(info.panes)) return [];
+  const main = pickMainPane(info.panes);
+  return info.panes.filter(p => {
+    if (!p || p === main || p.isSidebar) return false;
+    if (paneRoleOf(p.title) !== null) return false;
+    if ((Number(p.width) || 0) > 8) return false;
+    return paneLooksIdleBareShell(p, proc);
+  });
+}
+
+function reapOrphanPanes(info, proc = null) {
+  const doomed = orphanPanesToReap(info, proc);
+  for (const p of doomed) tmux(['kill-pane', '-t', p.pid], { allowFail: true });
+  if (doomed.length && info && Array.isArray(info.panes)) {
+    const doomedIds = new Set(doomed.map(p => p.pid));
+    info.panes = info.panes.filter(p => !doomedIds.has(p.pid));
+  }
+  return doomed.length;
+}
+
 function convergeResponsiveWindowLayout(cfg, info) {
   if (!info || !info.panes || !info.panes.length) return;
   const sidebar = info.panes.find(p => p.isSidebar);
-  const main = info.panes.find(p => paneRoleOf(p.title) === 'main')
-    || info.panes.find(p => !p.isSidebar && !isReservedPaneTitle(p.title));
+  const main = info.panes.find(p => paneRoleOf(p.title) === 'main') || pickMainPane(info.panes);
   const status = info.panes.find(p => paneRoleOf(p.title) === 'status')
     || info.panes.find(p => paneRoleOf(p.title) === 'webview');
   const bash = info.panes.find(p => paneRoleOf(p.title) === 'bash');
@@ -1107,6 +1154,7 @@ function fixLayout() {
     const out = tmux(['list-panes', '-s', '-t', SESSION, '-F',
       '#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_pid}\t#{pane_width}\t#{window_width}\t#{window_height}\t#{@nmuxlinux_project}\t#{pane_current_path}\t#{pane_current_command}'],
       { allowFail: true });
+    const proc = readProcIndex();
     const byWin = new Map();
     for (const line of out.split('\n')) {
       if (!line) continue;
@@ -1127,6 +1175,7 @@ function fixLayout() {
       rebuildMissingMain(cfg, info);
       ensureTaskOverlay(cfg, info);
       ensureSubPane(cfg, info);
+      reapOrphanPanes(info, proc);
       convergeResponsiveWindowLayout(cfg, info);
     }
     if (hudSuppressionActive()) killOmxHudPanes();
@@ -1172,8 +1221,7 @@ function ensureTaskOverlay(cfg, info) {
     return;
   }
 
-  const main = info.panes.find(p => paneRoleOf(p.title) === 'main')
-    || info.panes.find(p => !p.isSidebar && !isReservedPaneTitle(p.title));
+  const main = info.panes.find(p => paneRoleOf(p.title) === 'main') || pickMainPane(info.panes);
   if (!main) return;
   const plan = computeResponsiveLayout(info.winW, info.winH, cfg.sidebarWidth || SIDEBAR_WIDTH, {
     hasRight: true,
@@ -1238,8 +1286,7 @@ function ensureSubPane(cfg, info) {
     for (const p of subs) killSub(p);
     return;
   }
-  const main = info.panes.find(p => paneRoleOf(p.title) === 'main')
-    || info.panes.find(p => !p.isSidebar && !isReservedPaneTitle(p.title));
+  const main = info.panes.find(p => paneRoleOf(p.title) === 'main') || pickMainPane(info.panes);
   if (!main) return;
   const winTarget = `${cfg.session}:${info.idx}`;
 
@@ -1275,7 +1322,7 @@ function rebuildMissingMain(cfg, info) {
   if (!info || !info.panes.length) return;
   const sidebar = info.panes.find(p => p.isSidebar);
   if (!sidebar) return;
-  const main = info.panes.find(p => !p.isSidebar && !isReservedPaneTitle(p.title));
+  const main = pickMainPane(info.panes);
   if (main) return;
   const projName = info.proj;
   if (!projName) return;
@@ -3828,6 +3875,9 @@ if (require.main === module) {
     renderNoTaskFallbackLines,
     sanitizeTitle,
     paneRoleOf,
+    pickMainPane,
+    orphanPanesToReap,
+    paneLooksIdleBareShell,
     clipToCells,
     gjcSlugFor,
     parseGjcUserMessages,
