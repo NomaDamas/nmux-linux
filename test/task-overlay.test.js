@@ -127,6 +127,44 @@ test('graphics-blob title resolves to main pane, not a reserved role', () => {
   assert.equal(overlay.paneRoleOf('nmux-linux-sidebar'), 'sidebar');
   assert.equal(overlay.paneRoleOf('proj-status'), 'status');
 });
+
+function pane(pid, title, width, paneCmd = 'bash', extra = {}) {
+  return { pid, title, width, paneCmd, ppid: pid.replace('%', ''), isSidebar: false, ...extra };
+}
+
+test('pickMainPane chooses widest role-less pane when agent overwrites main title', () => {
+  const panes = [
+    pane('%282', 'nmux-linux-sidebar', 26, 'node', { isSidebar: true }),
+    pane('%304', '', 1),
+    pane('%281', 'π: Benchmark Status Report', 120, 'gjc'),
+    pane('%283', 'proj-status', 38, 'node'),
+    pane('%284', 'proj-bash', 38),
+    pane('%642', 'proj-sub', 189),
+  ];
+  assert.equal(overlay.pickMainPane(panes).pid, '%281');
+});
+
+test('orphanPanesToReap removes only collapsed idle role-less shell slivers', () => {
+  const info = { panes: [
+    pane('%282', 'nmux-linux-sidebar', 26, 'node', { isSidebar: true }),
+    pane('%281', 'π: Benchmark Status Report', 120, 'gjc'),
+    pane('%283', 'proj-status', 38, 'node'),
+    pane('%284', 'proj-bash', 38),
+    pane('%304', '', 1),
+    pane('%777', 'scratch', 40),
+    pane('%778', '', 2, 'vim'),
+  ] };
+  assert.deepEqual(overlay.orphanPanesToReap(info).map(p => p.pid), ['%304']);
+});
+
+test('idle bare shell detection keeps shells with child processes', () => {
+  const shell = pane('%304', '', 1, 'bash', { ppid: '304' });
+  const proc = {
+    commands: new Map([['400', 'sleep 100']]),
+    children: new Map([['304', ['400']]]),
+  };
+  assert.equal(overlay.paneLooksIdleBareShell(shell, proc), false);
+});
 test('layout lock serializes overlapping fix-layout hook runs', () => {
   let nestedRan = false;
   const outer = overlay.withLayoutLock(() => {
