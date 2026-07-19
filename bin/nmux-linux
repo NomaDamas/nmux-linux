@@ -2420,23 +2420,41 @@ function walkSubPaneTree(rootPid, out) {
   }
 }
 
-// Probe every source and pick the freshest non-empty one. mtime
-// alone is the tiebreaker — whatever agent has been writing most
-// recently wins the pane. excl carries the sub-pane sessions to
-// exclude so sub-pane activity never bleeds into the status overlay.
-function pickActiveTaskSource(cwd, excl) {
-  // gjc is the primary agent: when its transcript exists, surface the
-  // user's own command history (with click-to-jump). It takes priority
-  // over the task-list sources from other agents.
+// Probe every source and pick the current pane's task list. When a live
+// non-GJC agent is detected in the main pane, that agent's source wins and
+// stale GJC history is excluded. Otherwise retain the historical GJC-first
+// behavior, with mtime as the tiebreaker among task-list sources.
+function pickActiveTaskSource(cwd, excl, activeAgent = '') {
+  const agent = String(activeAgent || '').trim().toLowerCase();
+  const readers = {
+    claude: () => readClaudeSource(cwd, excl),
+    codex: () => readCodexSource(cwd, excl),
+    opencode: () => readOpencodeSource(cwd, excl),
+    omx: () => readOmxSource(cwd, excl),
+  };
+  const nonGjcReaders = [
+    readers.claude,
+    readers.codex,
+    readers.opencode,
+    readers.omx,
+    () => readTodoSource(cwd),
+  ];
+
+  if (agent && agent !== 'gjc') {
+    const preferred = readers[agent]?.();
+    if (preferred && preferred.tasks && preferred.tasks.length) return preferred;
+    const probes = nonGjcReaders.map(read => read()).filter(s => s && s.tasks && s.tasks.length);
+    if (!probes.length) return null;
+    probes.sort((a, b) => b.mtime - a.mtime);
+    return probes[0];
+  }
+
+  // gjc is the primary agent when it is active or when no active agent is
+  // known. Surface the user's own command history (with click-to-jump) before
+  // task-list sources from other agents.
   const gjc = readGjcSource(cwd, excl);
   if (gjc && gjc.tasks && gjc.tasks.length) return gjc;
-  const probes = [
-    readClaudeSource(cwd, excl),
-    readCodexSource(cwd, excl),
-    readOpencodeSource(cwd, excl),
-    readOmxSource(cwd, excl),
-    readTodoSource(cwd),
-  ].filter(s => s && s.tasks && s.tasks.length);
+  const probes = nonGjcReaders.map(read => read()).filter(s => s && s.tasks && s.tasks.length);
   if (!probes.length) return null;
   probes.sort((a, b) => b.mtime - a.mtime);
   return probes[0];
@@ -2697,12 +2715,7 @@ function taskOverlayStatusContext(paneId, cwd) {
   const [cmd, mainCwd, rootPid] = minfo.stdout.trimEnd().split('\t');
   ctx.mainCommand = cmd || '';
   ctx.mainCwd = mainCwd || ctx.mainCwd;
-  // Full process-tree agent detection is useful but expensive when every
-  // status pane performs it. Keep the overlay cheap by default; operators
-  // can enable the deeper lookup temporarily for debugging.
-  if (process.env.NMUX_TASK_OVERLAY_DETECT_AGENT === '1') {
-    ctx.agent = detectAgentNameInPane(rootPid);
-  }
+  ctx.agent = detectAgentNameInPane(rootPid);
   return ctx;
 }
 
@@ -2759,7 +2772,7 @@ function taskOverlayDaemon(cwd) {
   let viewportBottom = -1;       // index of last-rendered task; -1 = follow latest
   let autoFollow = true;         // if true, viewport sticks to the newest task
   let lastSortedRef = null;      // last rendered list (for click resolution)
-  let sourceCache = { at: 0, picked: null, excl: null };
+  let sourceCache = { at: 0, picked: null, excl: null, activeAgent: '' };
   let ctxCache = { at: 0, ctx: null };
   const SOURCE_SCAN_MS = Math.max(5000, Number(process.env.NMUX_TASK_SOURCE_SCAN_MS || 15000));
   const CONTEXT_SCAN_MS = Math.max(3000, Number(process.env.NMUX_TASK_CONTEXT_SCAN_MS || 10000));
@@ -2801,12 +2814,13 @@ function taskOverlayDaemon(cwd) {
     // set. This is the guarantee that whatever the user runs in the
     // sub pane stays out of the status overlay.
     const now = Date.now();
-    if (!sourceCache.excl || now - sourceCache.at >= SOURCE_SCAN_MS) {
-      const excl = collectSubPaneSessions(paneId);
-      sourceCache = { at: now, excl, picked: pickActiveTaskSource(cwd, excl) };
-    }
     if (!ctxCache.ctx || now - ctxCache.at >= CONTEXT_SCAN_MS) {
       ctxCache = { at: now, ctx: taskOverlayStatusContext(paneId, cwd) };
+    }
+    const activeAgent = ctxCache.ctx ? ctxCache.ctx.agent : '';
+    if (!sourceCache.excl || now - sourceCache.at >= SOURCE_SCAN_MS || sourceCache.activeAgent !== activeAgent) {
+      const excl = collectSubPaneSessions(paneId);
+      sourceCache = { at: now, excl, activeAgent, picked: pickActiveTaskSource(cwd, excl, activeAgent) };
     }
     const picked = sourceCache.picked;
     const tasks = picked ? picked.tasks : [];
@@ -3883,7 +3897,9 @@ if (require.main === module) {
     parseGjcUserMessages,
     listGjcSessionFiles,
     readGjcSource,
-    looksLikeAgent,
+    readCodexSource,
+    pickActiveTaskSource,
+    agentNameFromCmdline,
     looksLikeAgent,
     findAgentPidsInPane,
     withLayoutLock,

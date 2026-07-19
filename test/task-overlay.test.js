@@ -8,6 +8,18 @@ const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'nmux-home-'));
 process.env.HOME = TEST_HOME;
 const overlay = require('../bin/nmux-linux');
 
+function writeJsonl(filePath, records) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, records.map(r => typeof r === 'string' ? r : JSON.stringify(r)).join('\n') + '\n');
+}
+
+function codexDateDir(now = new Date()) {
+  const y = String(now.getFullYear()).padStart(4, '0');
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return path.join(TEST_HOME, '.codex', 'sessions', y, m, d);
+}
+
 test('parseGjcUserMessages extracts only user-typed messages, trimmed and ordered', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gjc-test-'));
   const fp = path.join(dir, 'session.jsonl');
@@ -24,6 +36,40 @@ test('parseGjcUserMessages extracts only user-typed messages, trimmed and ordere
   assert.deepEqual(msgs.map(m => m.subject), ['첫 명령', '둘째 명령']);
   assert.deepEqual(msgs.map(m => m.order), [0, 1]);
   assert.ok(msgs.every(m => m.status === 'message'));
+});
+test('active Codex source wins over stale GJC history', () => {
+  const cwd = path.join(TEST_HOME, 'projects', 'k-pol');
+  fs.mkdirSync(cwd, { recursive: true });
+
+  const gjcDir = path.join(TEST_HOME, '.gjc', 'agent', 'sessions', overlay.gjcSlugFor(cwd));
+  const gjcFile = path.join(gjcDir, 'stale.jsonl');
+  writeJsonl(gjcFile, [
+    { type: 'message', message: { role: 'user', attribution: 'user', content: [{ type: 'text', text: 'old gjc command' }] }, timestamp: '2026-01-01T00:00:00.000Z' },
+  ]);
+
+  const codexFile = path.join(codexDateDir(), 'rollout-2026-07-19T10-00-00-abc.jsonl');
+  writeJsonl(codexFile, [
+    { payload: { cwd } },
+    `{"timestamp":"2026-07-19T10:00:00.000Z","name":"update_plan","arguments":${JSON.stringify(JSON.stringify({ plan: [{ step: 'current codex step', status: 'in_progress' }] }))}}`,
+  ]);
+
+  // Make stale GJC history newer than the Codex rollout so active-agent
+  // selection, not mtime, is what prevents GJC from masking Codex.
+  const newer = new Date(Date.now() + 1000);
+  fs.utimesSync(gjcFile, newer, newer);
+
+  const pickedForCodex = overlay.pickActiveTaskSource(cwd, null, 'codex');
+  assert.match(pickedForCodex.source, /^codex · /);
+  assert.deepEqual(pickedForCodex.tasks.map(t => t.subject), ['current codex step']);
+
+  const pickedWithoutAgent = overlay.pickActiveTaskSource(cwd, null, '');
+  assert.match(pickedWithoutAgent.source, /^gjc · /);
+  assert.deepEqual(pickedWithoutAgent.tasks.map(t => t.subject), ['old gjc command']);
+});
+
+test('node codex wrapper is identified as Codex', () => {
+  assert.equal(overlay.agentNameFromCmdline('node /home/cheol/.local/bin/codex'), 'codex');
+  assert.equal(overlay.looksLikeAgent('node /home/cheol/.local/bin/codex'), true);
 });
 
 test('clipToCells truncates by terminal display width, not code-unit length', () => {
